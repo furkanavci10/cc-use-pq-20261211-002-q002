@@ -42,6 +42,17 @@ module shore_ledger (
     wire [15:0] offered_price;
     wire [7:0] offered_revision;
     wire offered_rate_valid;
+    wire [15:0] switch_lookup_price;
+    wire [7:0] switch_lookup_revision;
+    wire switch_lookup_enabled;
+    // Switch-specific tariff fields live above the meter sample fields so no
+    // switch control bit overlaps the boundary value or sequence.
+    wire [1:0] switch_request_slot = request_data[49:48];
+    wire [7:0] switch_request_revision = request_data[57:50];
+    wire [1:0] rate_lookup_slot = request_op == `OP_SWITCH ?
+        switch_request_slot : request_data[25:24];
+    wire [4:0] rate_lookup_status = !switch_lookup_enabled ? `ST_RATE :
+        (switch_lookup_revision != switch_request_revision) ? `ST_EPOCH : `ST_OK;
     wire [4:0] start_status;
     wire [4:0] access_status;
     wire [4:0] instrument_status;
@@ -63,6 +74,7 @@ module shore_ledger (
     wire sample_wrap;
     wire [23:0] last_count;
     wire [7:0] last_sequence;
+    wire [23:0] anchor_count;
     wire seeded;
     wire held;
     wire [15:0] good_samples;
@@ -108,8 +120,24 @@ module shore_ledger (
     wire [15:0] account_delivered;
     wire [2:0] account_outstanding;
     wire account_limited;
+    wire [4:0] switch_status;
+    wire switch_armed;
+    wire switch_proven;
+    wire [23:0] switch_old_units;
+    wire [23:0] switch_new_units;
+    wire [23:0] switch_cross_units;
+    wire [23:0] switch_boundary_count;
+    wire [7:0] switch_boundary_sequence;
+    wire [15:0] switch_new_price;
+    wire [1:0] switch_slot;
+    wire [7:0] switch_revision;
+    wire [47:0] invoice_amount;
+    wire switch_partial;
 
     wire is_cancel = request_op == `OP_CANCEL;
+    wire switch_query_mode = request_data[63];
+    wire switch_request = fire && well_formed && request_op == `OP_SWITCH &&
+                          !switch_query_mode;
     wire rate_commit = fire && request_op == `OP_RATE_SET && decision == `ST_OK;
     wire open_session = fire && request_op == `OP_START && decision == `ST_OK;
     wire post_invoice = fire && closing;
@@ -241,7 +269,7 @@ module shore_ledger (
         .update_slot(request_bay),
         .new_price(request_data[15:0]),
         .expected_revision(request_data[23:16]),
-        .lookup_slot(request_data[25:24]),
+        .lookup_slot(rate_lookup_slot),
         .status(rate_status),
         .revision(catalog_revision),
         .unit_price(catalog_price),
@@ -249,7 +277,11 @@ module shore_ledger (
         .next_revision(rate_next_revision),
         .lookup_price(offered_price),
         .lookup_revision(offered_revision),
-        .lookup_enabled(offered_rate_valid)
+        .lookup_enabled(offered_rate_valid),
+        .alt_lookup_slot(switch_request_slot),
+        .alt_lookup_price(switch_lookup_price),
+        .alt_lookup_revision(switch_lookup_revision),
+        .alt_lookup_enabled(switch_lookup_enabled)
     );
 
     session_book sessions (
@@ -300,6 +332,7 @@ module shore_ledger (
         .sample_wrap(sample_wrap),
         .last_count(last_count),
         .last_sequence(last_sequence),
+        .anchor_count(anchor_count),
         .seeded(seeded),
         .held(held),
         .good_samples(good_samples),
@@ -328,6 +361,59 @@ module shore_ledger (
         .paid_samples(paid_samples)
     );
 
+    rate_switch transitions (
+        .clk(clk), .rst(rst),
+        .bay(request_bay),
+        .new_session(open_session),
+        .closed(post_invoice),
+        .sample_write(sample_commit),
+        .was_seeded(seeded),
+        .meter_anchor_count(anchor_count),
+        .meter_last_count(last_count),
+        .meter_last_sequence(last_sequence),
+        .observed_count(request_data[23:0]),
+        .observed_sequence(request_data[31:24]),
+        .sample_delta(sample_units),
+        .register_switch(switch_request),
+        .offered_count(request_data[23:0]),
+        .offered_sequence(request_data[31:24]),
+        .new_price(switch_lookup_price),
+        .new_slot(switch_request_slot),
+        .new_revision(switch_request_revision),
+        .switch_status(switch_status),
+        .armed(switch_armed),
+        .proven(switch_proven),
+        .old_units(switch_old_units),
+        .new_units(switch_new_units),
+        .cross_units(switch_cross_units),
+        .kept_new_price(switch_new_price),
+        .kept_slot(switch_slot),
+        .kept_revision(switch_revision),
+        .boundary_count(switch_boundary_count),
+        .boundary_sequence(switch_boundary_sequence)
+    );
+
+    // Two-tariff settlement with a single correction multiplier.
+    // charge_book already prices every accepted unit at the opening tariff,
+    // so its amount equals total_units * old_price. The only correction is the
+    // proven new leg, which must move from the old to the new tariff:
+    //   due = total*old_price + new_units*(new_price - old_price)
+    // The cross segment stays booked at the opening price; cross units and
+    // both prices are returned by the switch response so the receiver can
+    // compute the full evidenced amount range. Signed arithmetic keeps the
+    // result exact even when the new tariff is lower.
+    wire signed [16:0] price_delta =
+        $signed({1'b0, switch_new_price}) - $signed({1'b0, price});
+    wire signed [41:0] switch_correction =
+        $signed({1'b0, switch_new_units}) * price_delta;
+    wire signed [48:0] corrected_amount =
+        $signed({1'b0, amount}) + switch_correction;
+    wire switch_overflow = corrected_amount < 0 ||
+                           corrected_amount > $signed({1'b0, 48'hffffffffffff});
+    assign invoice_amount = switch_armed ?
+        (switch_overflow ? 48'hffffffffffff : corrected_amount[47:0]) : amount;
+    assign switch_partial = switch_armed && !switch_proven && switch_cross_units != 0;
+
     invoice_spool spool (
         .clk(clk), .rst(rst),
         .push(post_invoice),
@@ -349,9 +435,9 @@ module shore_ledger (
         .posted(post_invoice),
         .posted_bay(request_bay),
         .posted_units(units),
-        .posted_amount(amount),
+        .posted_amount(invoice_amount),
         .posted_cancelled(is_cancel),
-        .posted_partial(partial),
+        .posted_partial(partial || switch_partial),
         .handed(handoff),
         .handed_bay(invoice_data[17:16]),
         .handed_amount(invoice_data[147:100]),
@@ -419,9 +505,11 @@ module shore_ledger (
     invoice_fields record_fields (
         .bay(request_bay), .session_id(session_id),
         .rate_slot(rate_slot), .rate_revision(rate_revision), .price(price),
-        .session_cap(session_cap), .units(units), .amount(amount),
-        .is_cancel(is_cancel), .partial(partial), .cap_reached(cap_reached),
-        .arithmetic_limited(arithmetic_limited), .policy_version(policy_version),
+        .session_cap(session_cap), .units(units), .amount(invoice_amount),
+        .is_cancel(is_cancel), .partial(partial || switch_partial),
+        .cap_reached(cap_reached),
+        .arithmetic_limited(switch_armed ? switch_overflow : arithmetic_limited),
+        .policy_version(policy_version),
         .invoice_record(invoice_record)
     );
 
@@ -431,12 +519,14 @@ module shore_ledger (
         .request_data(request_data),
         .well_formed(well_formed),
         .rate_status(rate_status),
+        .rate_lookup_status(rate_lookup_status),
         .rate_next_revision(rate_next_revision),
         .catalog_revision(catalog_revision),
         .catalog_price(catalog_price),
         .catalog_enabled(catalog_enabled),
         .offered_revision(offered_revision),
         .offered_price(offered_price),
+        .offered_rate_valid(offered_rate_valid),
         .start_status(start_status),
         .access_status(access_status),
         .instrument_status(instrument_status),
@@ -444,6 +534,17 @@ module shore_ledger (
         .resync_status(resync_status),
         .clear_status(clear_status),
         .event_read_status(event_read_status),
+        .switch_status(switch_status),
+        .switch_armed(switch_armed),
+        .switch_proven(switch_proven),
+        .switch_cross_units(switch_cross_units),
+        .switch_boundary_count(switch_boundary_count),
+        .switch_boundary_sequence(switch_boundary_sequence),
+        .switch_old_price(price),
+        .switch_new_price(switch_new_price),
+        .switch_offered_price(switch_lookup_price),
+        .switch_slot(switch_slot),
+        .switch_revision(switch_revision),
         .event_record(event_record),
         .diagnostics_epoch(diagnostics_epoch),
         .next_ordinal(next_ordinal),

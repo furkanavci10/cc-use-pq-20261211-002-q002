@@ -19,6 +19,7 @@ module meter_capture (
     output reg sample_wrap,
     output reg [23:0] last_count,
     output reg [7:0] last_sequence,
+    output reg [23:0] anchor_count,
     output reg seeded,
     output reg held,
     output reg [15:0] good_samples,
@@ -30,6 +31,7 @@ module meter_capture (
 );
     reg [23:0] counts [0:3];
     reg [7:0] sequences [0:3];
+    reg [23:0] anchor_counts [0:3];
     reg [3:0] have_anchor;
     reg [3:0] hold_state;
     reg [15:0] good [0:3];
@@ -55,6 +57,7 @@ module meter_capture (
     always @* begin
         last_count = counts[bay];
         last_sequence = sequences[bay];
+        anchor_count = anchor_counts[bay];
         seeded = have_anchor[bay];
         held = hold_state[bay];
         good_samples = good[bay];
@@ -102,6 +105,7 @@ module meter_capture (
             for (i = 0; i < 4; i = i + 1) begin
                 counts[i] <= 0;
                 sequences[i] <= 0;
+                anchor_counts[i] <= 0;
                 good[i] <= 0;
                 missing[i] <= 0;
                 wraps[i] <= 0;
@@ -114,6 +118,7 @@ module meter_capture (
             hold_state[bay] <= 1'b0;
             counts[bay] <= 0;
             sequences[bay] <= 0;
+            anchor_counts[bay] <= 0;
             good[bay] <= 0;
             missing[bay] <= 0;
             wraps[bay] <= 0;
@@ -128,6 +133,7 @@ module meter_capture (
             hold_state[bay] <= 1'b0;
             counts[bay] <= raw_count;
             sequences[bay] <= raw_sequence;
+            anchor_counts[bay] <= raw_count;
             restored[bay] <= add_sat16(restored[bay], 8'd1);
         end else if (observe) begin
             case (sample_status)
@@ -135,6 +141,10 @@ module meter_capture (
                     have_anchor[bay] <= 1'b1;
                     counts[bay] <= raw_count;
                     sequences[bay] <= raw_sequence;
+                    if (!have_anchor[bay]) begin
+                        // The first accepted reading is the retained anchor.
+                        anchor_counts[bay] <= raw_count;
+                    end
                     good[bay] <= add_sat16(good[bay], 8'd1);
                     missing[bay] <= add_sat16(missing[bay], sample_gap);
                     if (sample_wrap) begin

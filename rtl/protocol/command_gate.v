@@ -36,6 +36,19 @@ module command_gate (
         body_ok = 1'b0;
         known = 1'b1;
         case (request_op)
+            `OP_SWITCH: begin
+                session_required = 1'b1;
+                // A normal registration carries value [23:0], sequence
+                // [31:24], meter [47:32], slot [49:48], revision [57:50].
+                // Bit 63 selects a read-only state query (meter may be zero).
+                if (request_data[63]) begin
+                    body_ok = request_data[62:58] == 0;
+                end else begin
+                    body_ok = request_data[63:58] == 0 &&
+                              request_data[47:32] != 0 &&
+                              request_data[23:0] != 0;
+                end
+            end
             `OP_RATE_SET: begin
                 body_ok = request_data[63:24] == 0 && request_data[15:0] != 0;
             end

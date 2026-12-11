@@ -15,6 +15,7 @@ module protocol_tb;
 
         transact(4'd0, 1, 0, 0, `ST_FORMAT);
         transact(4'd15, 0, 0, 64'd1, `ST_FORMAT);
+        transact(`OP_SWITCH, 1, 0, 0, `ST_FORMAT);
         transact(`OP_RATE_SET, 0, 0, 0, `ST_FORMAT);
         transact(`OP_RATE_SET, 0, 0, 64'h100_0001, `ST_FORMAT);
         transact(`OP_RATE_SET, 0, 1, 16'd55, `ST_FORMAT);

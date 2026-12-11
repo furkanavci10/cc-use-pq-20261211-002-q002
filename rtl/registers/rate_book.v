@@ -16,7 +16,11 @@ module rate_book (
     output reg [7:0] next_revision,
     output reg [15:0] lookup_price,
     output reg [7:0] lookup_revision,
-    output reg lookup_enabled
+    output reg lookup_enabled,
+    input wire [1:0] alt_lookup_slot,
+    output reg [15:0] alt_lookup_price,
+    output reg [7:0] alt_lookup_revision,
+    output reg alt_lookup_enabled
 );
     reg [7:0] revisions [0:3];
     reg [15:0] prices [0:3];
@@ -30,6 +34,9 @@ module rate_book (
         lookup_price = prices[lookup_slot];
         lookup_revision = revisions[lookup_slot];
         lookup_enabled = installed[lookup_slot];
+        alt_lookup_price = prices[alt_lookup_slot];
+        alt_lookup_revision = revisions[alt_lookup_slot];
+        alt_lookup_enabled = installed[alt_lookup_slot];
         next_revision = revision;
         if (revision != expected_revision) begin
             status = `ST_EPOCH;
